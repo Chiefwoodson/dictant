@@ -29,8 +29,9 @@
   section.on{display:block}
   .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
   label.f{display:block;font-size:13px;color:var(--muted);margin:0 0 4px}
-  input[type=text],input[type=number],select{width:100%;font:inherit;font-size:16px;padding:9px 10px;border:1px solid #cfcbc0;border-radius:8px;background:#fff;color:var(--ink)}
-  input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  input[type=text],input[type=number],select,textarea{width:100%;font:inherit;font-size:16px;padding:9px 10px;border:1px solid #cfcbc0;border-radius:8px;background:#fff;color:var(--ink)}
+  textarea{resize:vertical}
+  input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
   .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
   .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
   .krow{display:grid;grid-template-columns:28px 1fr 64px;gap:8px;align-items:center;margin-bottom:8px}
@@ -140,6 +141,12 @@
     <div id="kRows" style="margin-top:6px"></div>
     <div id="kCopyBox" style="margin-top:4px" hidden><button class="btn sec sm" id="btnCopyV1" type="button">Скопировать ответы из варианта 1</button></div>
     <p class="hint">Несколько допустимых ответов пишите через «/», например <b>Волга / р. Волга</b>. Регистр, буква «ё» и пробелы не учитываются. Справа баллы за вопрос (одинаковые для всех вариантов). По ключу приложение понимает, где ждать цифры, а где буквы.</p>
+  </div>
+
+  <div class="card">
+    <label class="f" for="kWords">Словарь для распознавания</label>
+    <textarea id="kWords" rows="4" placeholder="Волга&#10;Ока&#10;Саудовская Аравия" aria-describedby="kWordsHelp"></textarea>
+    <p class="hint" id="kWordsHelp">Добавьте слова и словосочетания по теме, по одному на строке. Ответы из ключа учитываются автоматически. Приложение предложит до трёх похожих вариантов для подтверждения по фотографии.</p>
   </div>
 
   <div class="card">
@@ -696,6 +703,7 @@ function load(){
   if(!(k.nv >= 1 && k.nv <= 6)) k.nv = 1;
   if(k.show === undefined) k.show = true;
   if(!state.works) state.works = [];
+  if(typeof k.words !== 'string') k.words = '';
   if(!k.thr || k.thr.length!==3) k.thr=[85,65,45];
 }
 function save(){ try{ localStorage.setItem(LS_KEY, JSON.stringify(state)); }catch(e){} }
@@ -766,6 +774,7 @@ function buildKey(){
   $('#kTitle').value = state.key.title||''; $('#kCls').value = state.key.cls||'';
   $('#t5').value = state.key.thr[0]; $('#t4').value = state.key.thr[1]; $('#t3').value = state.key.thr[2];
   $('#kShow').checked = state.key.show !== false;
+  $('#kWords').value = state.key.words;
   renderChips(); renderKeyRows();
 }
 function chipsHtml(nv, on, attr){
@@ -797,6 +806,7 @@ $('#btnCopyV1').addEventListener('click', function(){
 });
 $('#kTitle').addEventListener('input', function(){ state.key.title = this.value; save(); });
 $('#kCls').addEventListener('input', function(){ state.key.cls = this.value; save(); });
+$('#kWords').addEventListener('input', function(){ state.key.words = this.value; save(); if(cur) updateMarks(); });
 ['t5','t4','t3'].forEach(function(id,k){ $('#'+id).addEventListener('input', function(){ var v=+this.value; if(v>0&&v<=100){ state.key.thr[k]=v; save(); } }); });
 $('#kRows').addEventListener('input', function(e){
   var t = e.target, i = +t.dataset.i;
@@ -856,6 +866,74 @@ function cellCrop(norm, W, L, xmm, ymm){
 var HOM = {A:'А',B:'В',C:'С',E:'Е',H:'Н',K:'К',M:'М',O:'О',P:'Р',T:'Т',X:'Х',Y:'У'};
 function toClassChar(c){ c = c.toUpperCase().replace('Ё','Е'); return HOM[c] || c; }
 
+function contextChars(text){ return String(text).replace(/[\s_]+/g,'').split('').map(toClassChar).join(''); }
+function contextLexicon(i, v){
+  var entries = new Map();
+  function add(text, fromKey){
+    String(text||'').split('/').forEach(function(part){
+      var value = part.replace(/\s+/g,' ').trim(), chars = contextChars(value);
+      if(!/[А-Я]/.test(chars) || chars.length > 20 || chars.split('').some(function(c){ return CLASSES.indexOf(c)<0; })) return;
+      var existing = entries.get(chars);
+      if(!existing || fromKey) entries.set(chars, { v:value, chars:chars, fromKey:!!fromKey });
+      // Отдельные слова позволяют собрать фразу, которой целиком нет в ключе.
+      (value.toUpperCase().match(/[А-ЯЁ]+/g)||[]).forEach(function(word){
+        var normalized = contextChars(word);
+        if(!entries.has(normalized)) entries.set(normalized, { v:word, chars:normalized, fromKey:false });
+      });
+    });
+  }
+  for(var variant=0;variant<state.key.nv;variant++){
+    for(var row=0;row<state.key.n;row++) add(keyAns(variant,row), false);
+  }
+  state.key.words.split(/\r?\n/).forEach(function(word){ add(word, false); });
+  add(keyAns(v,i), true);
+  return entries;
+}
+
+function contextSuggestions(cells, text, lexicon){
+  var filled = cells.filter(Boolean), raw = filled.map(function(c){ return c.ch; }).join('');
+  if(!filled.length) return [];
+  var suggestions = new Map();
+  function consider(entry){
+    if(entry.chars.length !== raw.length || entry.chars === raw) return;
+    var loss = 0, changes = 0, maxChanges = Math.min(4, Math.max(1, Math.ceil(raw.length*0.3)));
+    for(var pos=0;pos<raw.length;pos++){
+      if(entry.chars[pos] === raw[pos]) continue;
+      var cell = filled[pos], index = CLASSES.indexOf(entry.chars[pos]);
+      // Цифры и знаки сохраняются. Каждую замену должна поддерживать модель.
+      if(!/[А-Я]/.test(raw[pos]) || !/[А-Я]/.test(entry.chars[pos]) || index<0) return;
+      var probability = cell.p[index], best = cell.p[cell.top];
+      if(best >= 0.98 || probability < 0.015 || probability < best*0.04) return;
+      loss += Math.log(best/probability);
+      changes++;
+    }
+    if(changes > maxChanges || loss > 1.6+0.8*changes) return;
+    // Если прочитано известное слово, предлагаем только близкие по вероятности варианты.
+    if(lexicon.has(raw) && loss > 0.7) return;
+    var score = loss + 0.25*changes - (entry.fromKey ? 0.15 : 0);
+    var previous = suggestions.get(entry.chars);
+    if(!previous || score < previous.score) suggestions.set(entry.chars, { v:entry.v, score:score, fromKey:entry.fromKey });
+  }
+  lexicon.forEach(consider);
+  // Собираем варианты по словам, сохраняя пробелы и знаки исходной строки.
+  var parts = text.match(/[А-Я]+|[^А-Я]+/g)||[], beams = [{ v:'', cost:0 }], offset = 0;
+  parts.forEach(function(part){
+    var word = /^[А-Я]+$/.test(part), choices = [{ v:part, cost:0 }];
+    if(word && parts.length>1){
+      var wordCells = filled.slice(offset, offset+part.length), local = new Map();
+      lexicon.forEach(function(entry){ if(/^[А-Я]+$/.test(entry.chars) && entry.chars.length===part.length) local.set(entry.chars,entry); });
+      choices = choices.concat(contextSuggestions(wordCells, part, local).map(function(s){ return { v:s.v.toUpperCase(), cost:s.score+1 }; }));
+    }
+    var next = [];
+    beams.forEach(function(beam){ choices.forEach(function(choice){ next.push({ v:beam.v+choice.v, cost:beam.cost+choice.cost }); }); });
+    beams = next.sort(function(a,b){ return a.cost-b.cost; }).slice(0,16);
+    offset += contextChars(part).length;
+  });
+  if(parts.length>1) beams.forEach(function(beam){ consider({ v:beam.v, chars:contextChars(beam.v), fromKey:false }); });
+  var ranked = Array.from(suggestions.values()).sort(function(a,b){ return a.score-b.score || a.v.localeCompare(b.v,'ru'); });
+  return ranked.filter(function(s){ return s.score <= ranked[0].score+1.5; }).slice(0,3);
+}
+
 function readRow(i, cells, v){
   var keyText = keyAns(v, i), allowed = R.allowedFor(keyText||''), out = [], chars = [], minp = 1, weak = null, filled = 0, j;
   for(j=0;j<cells.length;j++){
@@ -872,18 +950,8 @@ function readRow(i, cells, v){
   }
   var text = chars.join('').replace(/\s+/g,' ').trim();
   var unsure = filled>0 && minp < 0.6;
-  // подсказка по ключу: все символы ключа входят в разумные варианты распознавания
-  var hint = null;
-  if(filled>0){
-    String(keyText||'').split('/').map(function(s){ return s.trim(); }).filter(Boolean).forEach(function(v){
-      var cs = v.replace(/\s+/g,'').split('').map(toClassChar);
-      if(cs.length !== filled || norm(v) === norm(text)) return;
-      var sc = 1, kk = 0;
-      for(var q=0;q<out.length;q++) if(out[q]){ var idx = CLASSES.indexOf(cs[kk++]); if(idx<0){ sc = 0; break; } sc = Math.min(sc, out[q].p[idx]); }
-      if(sc >= 0.1 && (!hint || sc > hint.score)) hint = { v: v, score: sc };
-    });
-  }
-  return { cells: out, text: text, unsure: unsure, weak: unsure ? weak : null, hint: hint, filled: filled };
+  var suggestions = contextSuggestions(out, text, contextLexicon(i,v));
+  return { cells: out, text: text, unsure: unsure, weak: unsure ? weak : null, suggestions: suggestions, filled: filled };
 }
 
 async function handleFile(file){
@@ -920,12 +988,12 @@ async function handleFile(file){
       feats.push(cells);
       var res = readRow(i, cells, v0);
       var p0 = px(RW.x0-2, top-0.8), p1 = px(RW.x0+RW.cellW*RW.cells+0.5, top+RW.cellH+0.8);
-      rows.push({ canvas: grayCanvas(r.norm, W, p0[0], p0[1], p1[0], p1[1]), cells: res.cells, text: res.text, unsure: res.unsure, weak: res.weak, hint: res.hint, filled: res.filled, override: null, touched: false, lrn: null, lrnText: null });
+      rows.push({ canvas: grayCanvas(r.norm, W, p0[0], p0[1], p1[0], p1[1]), cells: res.cells, text: res.text, unsure: res.unsure, weak: res.weak, suggestions: res.suggestions, filled: res.filled, override: null, touched: false, lrn: null, lrnText: null });
     }
     cur = { nameCanvas: nameCanvas, name:'', rows: rows, feats: feats, variant: variant, vmsg: vmsg, norm: r.norm, W: W, L: L };
     renderScan();
     var allEmpty = rows.every(function(r){ return r.filled===0; });
-    var nUnsure = rows.filter(function(r){ return r.unsure || r.hint; }).length;
+    var nUnsure = rows.filter(function(r){ return r.unsure || r.suggestions.length; }).length;
     setStatus(allEmpty ? 'В клетках ничего не найдено: бланк пустой или сильно засвечен. Попробуйте переснять.'
       : 'Прочитано. Жёлтым подсвечены ответы, которые стоит проверить' + (nUnsure ? ' ('+nUnsure+')' : '') + '. Нажатие на ✓/✗ меняет оценку вручную.', allEmpty ? 'warn' : '');
   }catch(e){
@@ -961,14 +1029,19 @@ function renderScan(){
   box.appendChild(again);
   card.addEventListener('input', function(e){
     var t=e.target; if(!t.classList.contains('ans')) return;
-    var i=+t.dataset.i; cur.rows[i].text=t.value; cur.rows[i].touched=true; cur.rows[i].unsure=false; cur.rows[i].override=null; updateMarks();
+    var i=+t.dataset.i; cur.rows[i].text=t.value; cur.rows[i].touched=true; cur.rows[i].suggestions=[]; cur.rows[i].unsure=false; cur.rows[i].override=null; updateMarks();
   });
   card.addEventListener('change', function(e){ if(e.target.classList.contains('ans')) commitCorrections(); });
   card.addEventListener('click', function(e){
     var b = e.target.closest('.mark');
     if(b){ var i=+b.dataset.i, ev = evalRow(i); cur.rows[i].override = !ev.ok; updateMarks(); return; }
     var acc = e.target.closest('[data-accept]');
-    if(acc){ var k=+acc.dataset.accept; cur.rows[k].text = cur.rows[k].hint.v; cur.rows[k].touched=true; cur.rows[k].unsure=false; cur.rows[k].override=null; syncInputs(); updateMarks(); commitCorrections(); }
+    if(acc){
+      var k=+acc.dataset.accept, row=cur.rows[k], suggestion=row.suggestions[+acc.dataset.choice];
+      if(!suggestion || row.touched) return;
+      row.text = suggestion.v; row.touched=true; row.suggestions=[]; row.unsure=false; row.override=null;
+      syncInputs(); updateMarks(); commitCorrections();
+    }
   });
   renderVarCard(); syncInputs(); updateMarks();
   $('#bar').hidden = false;
@@ -988,7 +1061,7 @@ function setVariant(v){
   cur.variant = v;
   cur.rows.forEach(function(r,i){
     var res = readRow(i, cur.feats[i], v);
-    r.cells = res.cells; r.text = res.text; r.unsure = res.unsure; r.weak = res.weak; r.hint = res.hint; r.filled = res.filled; r.override = null; r.touched = false;
+    r.cells = res.cells; r.text = res.text; r.unsure = res.unsure; r.weak = res.weak; r.suggestions = res.suggestions; r.filled = res.filled; r.override = null; r.touched = false;
   });
   renderVarCard(); syncInputs(); updateMarks();
 }
@@ -1002,16 +1075,19 @@ function updateMarks(){
   if(!cur || !cur.rows) return;
   var total = 0, max = maxPoints();
   cur.rows.forEach(function(r,i){
+    if(!r.touched) r.suggestions = contextSuggestions(r.cells, r.text, contextLexicon(i,vIdx()));
     var ev = evalRow(i); total += ev.pts;
     var inp = document.querySelector('#qcard .ans[data-i="'+i+'"]'); if(!inp) return;
     var holder = inp.closest('.qrow'), b = holder.querySelector('.mark'), alt = holder.querySelector('.alt');
-    var showHint = r.hint && !ev.auto && r.override===null;
+    var showHint = !r.touched && r.suggestions.length>0 && !ev.auto && r.override===null;
     inp.classList.toggle('q', !!(r.unsure || showHint));
     b.className = 'mark ' + (ev.ok?'ok':'bad') + (r.override!==null?' man':'');
     b.textContent = (ev.ok?'✓ ':'✗ ') + ev.pts;
     b.title = r.override!==null ? 'Оценка изменена вручную' : 'Нажмите, чтобы изменить оценку';
     var msg = '';
-    if(showHint) msg = 'Похоже на «'+esc(r.hint.v)+'» <button type="button" class="btn sec sm" data-accept="'+i+'">Это он</button>';
+    if(showHint) msg = '<span>Возможно, написано</span>' + r.suggestions.map(function(s,k){
+      return '<button type="button" class="btn sec sm" data-accept="'+i+'" data-choice="'+k+'" aria-label="Подтвердить '+esc(s.v)+'">'+esc(s.v)+'</button>';
+    }).join('');
     else if(r.unsure && r.weak && !ev.auto) msg = 'Сомневаюсь в символе №'+r.weak.pos+': '+esc(r.weak.alts.join(' или '));
     alt.hidden = !msg; alt.innerHTML = msg;
     var key = keyAns(vIdx(), i).trim();
